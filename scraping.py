@@ -133,11 +133,34 @@ def firstScrape(profile):
         return False
     
 
+# Returns normalized RSS tag text or a default when the tag is absent
+def _rss_tag_text(item, tag_name, default=None):
+    tag = item.find(tag_name)
+    if tag is None:
+        return default
+    return tag.get_text(strip=True)
+
+
+# Returns only RSS items representing film diary entries
+def _rss_film_items(doc, limit):
+    film_items = []
+
+    for item in doc.find_all("item"):
+        if not _rss_tag_text(item, "letterboxd:filmTitle"):
+            continue
+
+        film_items.append(item)
+        if len(film_items) == limit:
+            break
+
+    return film_items
+
+
 # Initial RSS scrape when a new user is added
 # Also is used as a verification if the added username exist on Letterboxd
 def firstScrape_rss(profile):
     url = f"https://letterboxd.com/{profile}/rss/"
-    UNMATCHABLE_TITLE = "__UNMATCHABLE__"
+    
     try:
         result = requests.get(url, headers=headers, timeout=10)
         if result.status_code != 200:
@@ -149,7 +172,7 @@ def firstScrape_rss(profile):
         if not channel:
             my_logger.info(f"Invalid or non-existent user: {profile}. Or not a valid RSS feed.")
             return False
-        items = doc.find_all("item")
+        items = _rss_film_items(doc, limit=1)
         
         if not items:
             profile_image = profileImage(profile)
@@ -158,12 +181,18 @@ def firstScrape_rss(profile):
         else:
             item = items[0]
 
-            film_title = item.find("letterboxd:filmTitle").string
-            film_release = item.find("letterboxd:filmYear").string
-            film_rating = item.find("letterboxd:memberRating").string if item.find("letterboxd:memberRating") else "0"
+            film_title = _rss_tag_text(item, "letterboxd:filmTitle")
+            film_release = _rss_tag_text(
+                item, "letterboxd:filmYear", default="Unknown"
+            )
+            film_rating = _rss_tag_text(
+                item, "letterboxd:memberRating", default="0"
+            )
             film_review = filmReview(item)
-            diary_url = item.find("link").string
-            film_rewatch = False if item.find("letterboxd:rewatch").string == "No" else True
+            diary_url = _rss_tag_text(item, "link", default=False)
+            film_rewatch = (
+                _rss_tag_text(item, "letterboxd:rewatch", default="No") != "No"
+            )
             film_poster = filmPoster(item)
             profile_image = profileImage(profile)
             #filmImage(details)
@@ -258,14 +287,14 @@ def diaryScrape_rss(profile, entry):
             my_logger.info(f"Invalid or non-existent user: {profile}. Or not a valid RSS feed.")
             return False, None
         
-        items = doc.find_all("item")[:5]
+        items = _rss_film_items(doc, limit=5)
         first = True
 
         if not items:
             return False, None
         
-        for item in items[:5]:
-            title = item.find("letterboxd:filmTitle").string
+        for item in items:
+            title = _rss_tag_text(item, "letterboxd:filmTitle")
             if title == entry:
                 if first:
                     return False, None
@@ -273,10 +302,16 @@ def diaryScrape_rss(profile, entry):
                     break
             first = False
 
-            released = item.find("letterboxd:filmYear").string
-            rating = item.find("letterboxd:memberRating").string if item.find("letterboxd:memberRating") else "0"
-            link = item.find("link").string
-            rewatch = filmRewatch(item)
+            released = _rss_tag_text(
+                item, "letterboxd:filmYear", default="Unknown"
+            )
+            rating = _rss_tag_text(
+                item, "letterboxd:memberRating", default="0"
+            )
+            link = _rss_tag_text(item, "link", default=False)
+            rewatch = (
+                _rss_tag_text(item, "letterboxd:rewatch", default="No") != "No"
+            )
             poster_url = filmPoster(item)
                 
             film_title.append(title)
@@ -319,7 +354,7 @@ def favoriteFilmsScrape(profile):
             return "No favorites"
         else:
             if ulist:
-                list_items = ulist.find_all("li", class_="posteritem favourite-production-poster-container")
+                list_items = ulist.find_all("div", class_="favourite-production-poster-container")
                 for item in list_items:
                     img = item.find("div", class_= "react-component")
                     title = img["data-item-name"]
