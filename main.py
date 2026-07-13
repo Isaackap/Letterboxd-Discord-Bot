@@ -1,19 +1,21 @@
-import discord, logging, psycopg2, asyncio, logging, requests, random
+import asyncio
+import logging
+
+import discord
+import psycopg2
+import requests
 from discord.ext import commands, tasks
 from discord import app_commands, Embed, TextChannel
-from config import token, db_password, api_key, db_port, MAX_USER_COUNT_PER_SERVER, TASK_LOOP_INTERVAL
-from scraping import firstScrape_rss, diaryScrape_rss, favoriteFilmsScrape, profileImageOnReady
-from helper import build_embed_message, update_last_entry, check_channel
-
-
-def get_db_connection():
-    return psycopg2.connect(
-        host="localhost",
-        database="discordbotdb",
-        user="postgres",
-        password=db_password,
-        port=db_port
-    )
+from config import token, api_key, MAX_USER_COUNT_PER_SERVER, TASK_LOOP_INTERVAL
+from database import (
+    check_channel,
+    get_db_connection,
+    get_diary_subscriptions,
+    update_last_entries,
+)
+from diary import entries_since, scrape_diary_profiles
+from discord_helpers import build_embed_message, get_text_channel
+from scraping import firstScrape_rss, favoriteFilmsScrape
 
 # Logger setup for all custom code logging
 my_logger = logging.getLogger("mybot")
@@ -672,98 +674,75 @@ async def film_search(interaction: discord.interactions, arg: str):
 #     await interaction.response.send_message("This command is currently a work in progress")
 
 
-# Task loop set to perform every set interval
-# Grabs all users in the database and loops through each one to scrape their diary info
-# Scraping function is setup to scrape the 5 most recent entries, but will stop early if the stored 'last_entry'
-# is reached in the diary, so it will only return new entries compared to the 'last_entry'
-# Then will call update_last_entry() to update the 'last_entry' with the new title
+# Task loop set to perform every configured interval. RSS fetches are grouped by
+# profile so duplicate users only produce one request, even if their server rows
+# have temporarily fallen out of sync.
 @tasks.loop(minutes=TASK_LOOP_INTERVAL)
 async def diary_loop():
-    my_logger.info("Task loop has began.")
+    my_logger.info("Task loop has begun.")
 
-    no_entry_users = {}
-    new_entry_users = {}
+    no_entry_users = set()
+    new_entry_users = set()
     channel_cache = {}
+    successful_updates = []
 
     try:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("""SELECT sc.channel_id, sc.server_id, du.profile_name, du.last_entry, du.profile_url, du.profile_image
-                    FROM server_channels sc
-                    JOIN diary_users du ON sc.server_id = du.server_id""")
-        results = cur.fetchall()
-        cur.close()
-        conn.close()
+        subscriptions = await asyncio.to_thread(get_diary_subscriptions)
+        scrape_results = await scrape_diary_profiles(subscriptions.keys())
 
-        for channel_id, server_id, profile_name, last_entry, profile_url, profile_image in results:
-            if profile_name in no_entry_users:
+        for profile_name, profile_subscriptions in subscriptions.items():
+            scrape_result = scrape_results[profile_name]
+            if isinstance(scrape_result, Exception):
+                my_logger.error(f"Error scraping {profile_name}: {scrape_result}")
                 continue
-            
-            if channel_id in channel_cache:
-                channel = channel_cache[channel_id]
-            else:
-                try:
-                    channel = await bot.fetch_channel(channel_id)
-                    channel_cache[channel_id] = channel
-                except discord.NotFound:
-                    my_logger.warning(f"Channel {channel_id} not found.")
-                    continue
-                except discord.Forbidden:
-                    my_logger.warning(f"Missing permissions to access channel {channel_id} of server {server_id}")
-                    continue
-                except Exception as e:
-                    my_logger.error(f"Error fetching channel {channel_id}: {e}")
-                    continue
-            
-            if not isinstance(channel, discord.TextChannel):
-                my_logger.warning(f"Channel {channel_id} is not a text channel.")
+            if not scrape_result or not scrape_result[0]:
+                no_entry_users.add(profile_name)
                 continue
 
-            if profile_name not in new_entry_users:
-                await asyncio.sleep(random.randint(1, 3))  # To help with rate limiting issues, only when scraping
+            profile_had_new_entry = False
+            for channel_id, server_id, last_entry, profile_url, profile_image in profile_subscriptions:
+                unseen_entries = entries_since(scrape_result, last_entry)
+                if unseen_entries is None:
+                    continue
+
+                profile_had_new_entry = True
+                channel = await get_text_channel(
+                    bot, channel_id, server_id, channel_cache
+                )
+                if channel is None:
+                    continue
 
                 try:
-                    result = await asyncio.to_thread(diaryScrape_rss, profile_name, last_entry)
-                    if not result[0]:
-                        no_entry_users[profile_name] = server_id
-                        continue
-
-                    embed, film_title = await asyncio.to_thread(build_embed_message, result, profile_url, profile_name, profile_image)
-                    await asyncio.to_thread(update_last_entry, server_id, profile_name, film_title)
-                    new_entry_users[profile_name] = (embed, film_title)
-                
-                    for message in embed:
+                    embeds, film_title = build_embed_message(
+                        unseen_entries, profile_url, profile_name, profile_image
+                    )
+                    for message in embeds:
                         await channel.send(embed=message)
-                        await asyncio.sleep(0.5)
-
+                    successful_updates.append((film_title, profile_name, server_id))
                 except discord.NotFound:
                     my_logger.warning(f"Channel {channel_id} not found.")
                 except discord.Forbidden:
-                    my_logger.warning(f"Missing permissions to send in channel {channel_id} of server {server_id}")
+                    my_logger.warning(
+                        f"Missing permissions to send in channel {channel_id} of server {server_id}"
+                    )
                 except Exception as e:
-                    my_logger.error(f"Error sending Task Loop message to {channel_id}, {profile_name}: {e}")
+                    my_logger.error(
+                        f"Error sending Task Loop message to {channel_id}, {profile_name}: {e}"
+                    )
+
+            if profile_had_new_entry:
+                new_entry_users.add(profile_name)
             else:
-                try:
-                    embed, film_title = new_entry_users[profile_name]
-                    await asyncio.to_thread(update_last_entry, server_id, profile_name, film_title)
-                        
-                    for message in embed:
-                        await channel.send(embed=message)
-                        await asyncio.sleep(0.5)
+                no_entry_users.add(profile_name)
 
-                except discord.NotFound:
-                    my_logger.warning(f"Channel {channel_id} not found.")
-                except discord.Forbidden:
-                    my_logger.warning(f"Missing permissions to send in channel {channel_id} of server {server_id}")
-                except Exception as e:
-                    my_logger.error(f"Error sending Task Loop message to {channel_id}, {profile_name}: {e}")
+        await asyncio.to_thread(update_last_entries, successful_updates)
 
     except Exception as e:
         my_logger.error(f"Scheduled task failed: {e}")
 
     my_logger.info("Task loop has finished.")
-    my_logger.debug(f"Users with no new entries this loop: {no_entry_users.keys()}")
-    my_logger.debug(f"Users with new entries this loop: {new_entry_users.keys()}")
+    my_logger.debug(f"Users with no new entries this loop: {no_entry_users}")
+    my_logger.debug(f"Users with new entries this loop: {new_entry_users}")
 
 
 @diary_loop.before_loop
