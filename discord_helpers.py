@@ -1,10 +1,27 @@
 import logging
+from urllib.parse import urlparse
 
 import discord
 from discord import Embed
 
+from constants import DEFAULT_PROFILE_IMAGE_URL
+
 
 my_logger = logging.getLogger("mybot")
+
+
+def is_http_url(value):
+    if not isinstance(value, str):
+        return False
+
+    parsed = urlparse(value.strip())
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def profile_image_or_default(value):
+    if is_http_url(value):
+        return value.strip()
+    return DEFAULT_PROFILE_IMAGE_URL
 
 
 def build_embed_message(data, profile_url, profile_name, profile_image):
@@ -70,18 +87,25 @@ def build_embed_message(data, profile_url, profile_name, profile_image):
             if poster_url:
                 embed.set_thumbnail(url=poster_url)
 
-            if not rewatch:
-                embed.set_author(
-                    name=f"{profile_name} Watched 🎦",
-                    url=profile_url,
-                    icon_url=profile_image,
+            author = {
+                "name": (
+                    f"{profile_name} Rewatched 🔁"
+                    if rewatch
+                    else f"{profile_name} Watched 🎦"
+                ),
+                "url": profile_url,
+            }
+            resolved_profile_image = profile_image_or_default(profile_image)
+            if resolved_profile_image == DEFAULT_PROFILE_IMAGE_URL and not is_http_url(
+                profile_image
+            ):
+                my_logger.warning(
+                    "Using default profile image for %s; scraped value was %r",
+                    profile_name,
+                    profile_image,
                 )
-            else:
-                embed.set_author(
-                    name=f"{profile_name} Rewatched 🔁",
-                    url=profile_url,
-                    icon_url=profile_image,
-                )
+            author["icon_url"] = resolved_profile_image
+            embed.set_author(**author)
 
             if review:
                 embed.add_field(name="Review", value=review, inline=False)

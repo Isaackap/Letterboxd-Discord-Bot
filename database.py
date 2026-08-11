@@ -19,6 +19,33 @@ def get_db_connection():
     )
 
 
+# One-time migration for rows created when profile avatar scraping failed
+def backfill_default_profile_images(default_profile_image_url):
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute(
+                """UPDATE diary_users
+                   SET profile_image = %s, updated_at = now()
+                   WHERE profile_image IS NULL
+                      OR btrim(profile_image) = ''
+                      OR lower(btrim(profile_image)) IN ('false', 'none', 'null')""",
+                (default_profile_image_url,),
+            )
+            updated_count = cur.rowcount
+
+        conn.commit()
+        return updated_count
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
 # Check whether a command was used in the server's configured channel
 def check_channel(channel_id, guild_id):
     conn = None

@@ -7,14 +7,23 @@ import requests
 from discord.ext import commands, tasks
 from discord import app_commands, Embed, TextChannel
 from config import token, api_key, MAX_USER_COUNT_PER_SERVER, TASK_LOOP_INTERVAL
+from constants import (
+    DEFAULT_PROFILE_IMAGE_URL,
+    RUN_PROFILE_IMAGE_BACKFILL_ON_STARTUP,
+)
 from database import (
+    backfill_default_profile_images,
     check_channel,
     get_db_connection,
     get_diary_subscriptions,
     update_last_entries,
 )
 from diary import entries_since, scrape_diary_profiles
-from discord_helpers import build_embed_message, get_text_channel
+from discord_helpers import (
+    build_embed_message,
+    get_text_channel,
+    profile_image_or_default,
+)
 from scraping import firstScrape_rss, favoriteFilmsScrape
 
 # Logger setup for all custom code logging
@@ -30,18 +39,34 @@ my_logger.propagate = False
 
 # Logger setup for only discord api logging
 handler = logging.FileHandler(filename='discord.log', encoding='utf-8', mode='w')
-intents = discord.Intents.default()
-intents.message_content = True
-intents.members = True
 
+intents = discord.Intents.default()
 bot = commands.Bot(command_prefix='!', intents=intents)
+profile_image_backfill_ran = False
 
 @bot.event
 async def on_ready():
+    global profile_image_backfill_ran
     my_logger.info(f"We are ready to go in, {bot.user.name}")
     current_guild_ids = {guild.id for guild in bot.guilds}
     conn = None
     cur = None
+
+    # One-time migration for legacy false-like profile image values. This is
+    # idempotent and can be disabled in constants.py after a successful run.
+    if RUN_PROFILE_IMAGE_BACKFILL_ON_STARTUP and not profile_image_backfill_ran:
+        try:
+            updated_count = backfill_default_profile_images(
+                DEFAULT_PROFILE_IMAGE_URL
+            )
+        except Exception as e:
+            my_logger.error(f"Profile image startup backfill failed: {e}")
+        else:
+            profile_image_backfill_ran = True
+            my_logger.info(
+                "Profile image startup backfill updated %s row(s).",
+                updated_count,
+            )
 
     try:        # Checks if servers are registered in the database, incase on_guild_join() failed to initialize 
         conn = get_db_connection()
@@ -286,10 +311,11 @@ async def add(interaction: discord.Interaction, arg: str):
                 return
             else:
                 if result[0] is True:
-                    profile_image = result[8]
+                    profile_image = profile_image_or_default(result[8])
                     embed, film_title = build_embed_message(result, profile_url, profile_name, profile_image)
                 else:
                     film_title, profile_image = result[0], result[1]
+                    profile_image = profile_image_or_default(profile_image)
             try:
                 server_update_query = """UPDATE discord_servers
                 SET user_count = user_count + 1, updated_at = now()

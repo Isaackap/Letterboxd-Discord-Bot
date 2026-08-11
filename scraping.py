@@ -1,6 +1,7 @@
 from bs4 import BeautifulSoup
 import requests, logging
 from time import sleep
+from urllib.parse import urljoin, urlparse
 
 my_logger = logging.getLogger("mybot")
 
@@ -9,6 +10,19 @@ headers = {
     "Accept": "applications/rss+xml, application/xml;q=0.9, */*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
     }  
+
+
+# Return an absolute HTTP(S) URL, or False for unusable image values
+def normalize_http_url(value, base_url):
+    if not isinstance(value, str) or not value.strip():
+        return False
+
+    normalized = urljoin(base_url, value.strip())
+    parsed = urlparse(normalized)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return False
+
+    return normalized
 
 
 def filmTitle(data, last_entry):
@@ -89,10 +103,16 @@ def profileImage(data):
         doc = BeautifulSoup(result.text, "html.parser")
         span = doc.find("span", class_="avatar -a110 -large")
         if span:
-            image_url = span.find("img")
-            return image_url["src"]
-        else:
-            return False
+            image = span.find("img")
+            if image:
+                # Letterboxd may return an absolute URL, a protocol-relative URL,
+                # or a lazy-loaded placeholder. Only return a URL Discord accepts.
+                for attribute in ("src", "data-src"):
+                    image_url = normalize_http_url(image.get(attribute), result.url)
+                    if image_url:
+                        return image_url
+
+        return False
     except Exception as e:
         my_logger.error(f"Error retrieving {data} info: {e}")
         return False
