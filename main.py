@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from logging.handlers import RotatingFileHandler
 
 import discord
 import psycopg2
@@ -28,9 +29,14 @@ from scraping import firstScrape_rss, favoriteFilmsScrape
 
 # Logger setup for all custom code logging
 my_logger = logging.getLogger("mybot")
-my_logger.setLevel(logging.DEBUG)
+my_logger.setLevel(logging.INFO)
 
-handler = logging.FileHandler("mybot.log", mode="w")
+handler = RotatingFileHandler(
+    filename="bot.log",
+    encoding="utf-8",
+    maxBytes=10 * 1024 * 1024,
+    backupCount=4
+)
 formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
 handler.setFormatter(formatter)
 
@@ -38,7 +44,13 @@ my_logger.addHandler(handler)
 my_logger.propagate = False
 
 # Logger setup for only discord api logging
-handler = logging.FileHandler(filename='discord.log', encoding='utf-8', mode='w')
+handler = RotatingFileHandler(
+    filename="discord.log",
+    encoding="utf-8",
+    maxBytes=10 * 1024 * 1024,
+    backupCount=4
+)
+handler.setFormatter(formatter)
 
 intents = discord.Intents.default()
 bot = commands.Bot(command_prefix='!', intents=intents)
@@ -776,4 +788,4 @@ async def before_diary_loop():
     my_logger.info("Waiting until bot is ready for task startup")
     await bot.wait_until_ready()
 
-bot.run(token, log_handler=handler, log_level=logging.DEBUG)
+bot.run(token, log_handler=handler, log_level=logging.INFO)
